@@ -37,6 +37,7 @@ aside{border-left:1px solid var(--line);overflow-y:auto;background:var(--panel)}
 .pop img{width:100%;max-height:140px;object-fit:cover;border-radius:4px}
 .pop h3{margin:6px 0 4px;font-size:15px}
 .pop p{margin:0 0 6px;font-size:13px}
+@media (max-width:520px){h1 span{display:block;margin:2px 0 0}}
 @media (max-width:760px){main{grid-template-columns:1fr;grid-template-rows:55vh auto}aside{border-left:0;border-top:1px solid var(--line);overflow:visible}}
 </style>
 </head>
@@ -50,6 +51,7 @@ aside{border-left:1px solid var(--line);overflow-y:auto;background:var(--panel)}
       <option value="5000" selected>5 km</option>
       <option value="10000">10 km</option>
     </select>
+    <select id="lang" aria-label="Wikipedia language" title="Wikipedia language"></select>
     <button type="submit" id="go">Search</button>
     <button type="button" id="me">Use my location</button>
   </form>
@@ -63,11 +65,33 @@ aside{border-left:1px solid var(--line);overflow-y:auto;background:var(--panel)}
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <script>
 {
-const WIKI = 'https://en.wikipedia.org/w/api.php';
 const NOMINATIM = 'https://nominatim.openstreetmap.org/search';
 const LIMIT = 50; // geosearch max is 500; 50 keeps the map readable
 
+// Wikipedia editions offered in the selector: [code, native name]
+const LANGS = [
+  ['en', 'English'], ['it', 'Italiano'], ['de', 'Deutsch'], ['fr', 'Français'],
+  ['es', 'Español'], ['pt', 'Português'], ['nl', 'Nederlands'], ['da', 'Dansk'],
+  ['sv', 'Svenska'], ['pl', 'Polski']
+];
+const LANG_KEY = 'wikilocal.lang';
+
 const $ = id => document.getElementById(id);
+
+// Default language: the viewer's last manual choice, else the first browser language we support, else English.
+function defaultLang() {
+  try { const saved = localStorage.getItem(LANG_KEY); if (LANGS.some(l => l[0] === saved)) return saved; } catch (e) {}
+  const prefs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en'];
+  for (const p of prefs) {
+    const code = String(p).toLowerCase().split('-')[0];
+    if (LANGS.some(l => l[0] === code)) return code;
+  }
+  return 'en';
+}
+$('lang').innerHTML = LANGS.map(([c, n]) => '<option value="' + c + '">' + n + ' (' + c + ')</option>').join('');
+$('lang').value = defaultLang();
+const lang = () => $('lang').value;
+const wikiApi = () => 'https://' + lang() + '.wikipedia.org/w/api.php';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtDist = m => m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(1) + ' km';
 
@@ -88,7 +112,7 @@ function busy(on) { $('go').disabled = on; $('me').disabled = on; }
 async function geocode(q) {
   const u = new URL(NOMINATIM);
   u.search = new URLSearchParams({ q, format: 'jsonv2', limit: '1', addressdetails: '0' });
-  const res = await fetch(u, { headers: { 'Accept-Language': 'en' } });
+  const res = await fetch(u, { headers: { 'Accept-Language': lang() } });
   if (!res.ok) throw new Error('Geocoding failed (' + res.status + ')');
   const data = await res.json();
   if (!data.length) return null;
@@ -96,7 +120,7 @@ async function geocode(q) {
 }
 
 async function wiki(params) {
-  const u = new URL(WIKI);
+  const u = new URL(wikiApi());
   u.search = new URLSearchParams({ format: 'json', formatversion: '2', origin: '*', ...params });
   const res = await fetch(u);
   if (!res.ok) throw new Error('Wikipedia request failed (' + res.status + ')');
@@ -130,7 +154,7 @@ async function nearby(lat, lon, radius) {
     .map(p => ({
       id: p.pageid,
       title: p.title,
-      url: p.fullurl || 'https://en.wikipedia.org/?curid=' + p.pageid,
+      url: p.fullurl || 'https://' + lang() + '.wikipedia.org/?curid=' + p.pageid,
       lat: p.coordinates[0].lat,
       lon: p.coordinates[0].lon,
       dist: p.coordinates[0].dist ?? 0,
@@ -209,14 +233,17 @@ function show(origin, pages, radius) {
   map.fitBounds(L.latLng(origin.lat, origin.lon).toBounds(radius * 2), { padding: [20, 20] });
 }
 
+let lastOrigin = null;
+
 async function run(origin) {
+  lastOrigin = origin;
   const radius = +$('r').value;
   setStatus('Looking for Wikipedia articles nearby...');
   const pages = await nearby(origin.lat, origin.lon, radius);
   show(origin, pages, radius);
   setStatus(pages.length
-    ? pages.length + ' article' + (pages.length === 1 ? '' : 's') + ' within ' + fmtDist(radius) + ' of ' + origin.label
-    : 'No articles found near ' + origin.label);
+    ? pages.length + ' article' + (pages.length === 1 ? '' : 's') + ' on ' + lang() + '.wikipedia within ' + fmtDist(radius) + ' of ' + origin.label
+    : 'No articles on ' + lang() + '.wikipedia near ' + origin.label + '. Try another language or a larger radius.');
 }
 
 $('f').addEventListener('submit', async e => {
@@ -250,7 +277,19 @@ $('me').addEventListener('click', () => {
   }, { enableHighAccuracy: true, timeout: 10000 });
 });
 
-$('r').addEventListener('change', () => { if ($('q').value.trim()) $('f').requestSubmit(); });
+// Radius or language changed: repeat the last search at the same place (no new geocoding).
+async function rerun() {
+  if (!lastOrigin) return;
+  busy(true);
+  try { await run(lastOrigin); }
+  catch (err) { setStatus(err.message || 'Something went wrong. Please try again.', true); }
+  finally { busy(false); }
+}
+$('r').addEventListener('change', rerun);
+$('lang').addEventListener('change', () => {
+  try { localStorage.setItem(LANG_KEY, lang()); } catch (e) {}
+  rerun();
+});
 }
 </script>
 </body>
