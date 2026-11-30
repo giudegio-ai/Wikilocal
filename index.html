@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wikilocal</title>
+<meta name="description" content="Enter an address and see the Wikipedia articles around it on a map.">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<style>
+:root{color-scheme:light dark;--bg:#ffffff;--ink:#14181f;--muted:#5b6472;--line:#dde1e7;--panel:#f5f7fa;--accent:#0b57d0;--accent-ink:#ffffff;--err:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1216;--ink:#e8ebef;--muted:#9aa3ae;--line:#2a3039;--panel:#171b21;--accent:#7cacf8;--accent-ink:#0f1216;--err:#f2b8b5}}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
+header{padding:16px max(4vw,16px) 12px;border-bottom:1px solid var(--line)}
+h1{margin:0 0 10px;font-size:24px;letter-spacing:-.01em}
+h1 span{color:var(--muted);font-weight:400;font-size:16px;margin-left:8px}
+form{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#q{flex:1 1 280px;font:inherit;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+select,button{font:inherit;padding:10px 14px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer;min-height:44px}
+button[type=submit]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+button:disabled{opacity:.6;cursor:progress}
+#status{margin:8px 0 0;font-size:14px;color:var(--muted);min-height:1.5em}
+#status.err{color:var(--err)}
+main{flex:1;display:grid;grid-template-columns:minmax(0,1fr) 380px;min-height:0}
+#map{min-height:320px}
+aside{border-left:1px solid var(--line);overflow-y:auto;background:var(--panel)}
+#list{list-style:none;margin:0;padding:0}
+#list li{display:grid;grid-template-columns:72px minmax(0,1fr);gap:12px;padding:12px 16px;border-bottom:1px solid var(--line);cursor:pointer}
+#list li:hover,#list li.on{background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.thumb{width:72px;height:72px;border-radius:6px;object-fit:cover;background:var(--line)}
+.t{font-weight:600;margin:0}
+.d{font-size:13px;color:var(--muted);white-space:nowrap}
+.x{font-size:14px;margin:4px 0 0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.empty{padding:24px 16px;color:var(--muted)}
+.pop{max-width:240px}
+.pop img{width:100%;max-height:140px;object-fit:cover;border-radius:4px}
+.pop h3{margin:6px 0 4px;font-size:15px}
+.pop p{margin:0 0 6px;font-size:13px}
+@media (max-width:760px){main{grid-template-columns:1fr;grid-template-rows:55vh auto}aside{border-left:0;border-top:1px solid var(--line);overflow:visible}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Wikilocal <span>Wikipedia articles around an address</span></h1>
+  <form id="f">
+    <input id="q" type="search" placeholder="Enter an address, e.g. Piazza del Duomo, Milan" autocomplete="street-address" required aria-label="Address">
+    <select id="r" aria-label="Search radius">
+      <option value="1000">1 km</option>
+      <option value="5000" selected>5 km</option>
+      <option value="10000">10 km</option>
+    </select>
+    <button type="submit" id="go">Search</button>
+    <button type="button" id="me">Use my location</button>
+  </form>
+  <p id="status" role="status" aria-live="polite">Enter an address to see nearby Wikipedia articles.</p>
+</header>
+<main>
+  <div id="map" aria-label="Map"></div>
+  <aside><ul id="list"></ul><p class="empty" id="empty">Results will appear here, sorted by distance.</p></aside>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script>
+{
+const WIKI = 'https://en.wikipedia.org/w/api.php';
+const NOMINATIM = 'https://nominatim.openstreetmap.org/search';
+const LIMIT = 50; // geosearch max is 500; 50 keeps the map readable
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtDist = m => m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(1) + ' km';
+
+const map = L.map('map').setView([45.4642, 9.19], 5);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+}).addTo(map);
+const layer = L.layerGroup().addTo(map);
+const markers = new Map();
+
+function setStatus(msg, isErr = false) {
+  $('status').textContent = msg;
+  $('status').classList.toggle('err', isErr);
+}
+function busy(on) { $('go').disabled = on; $('me').disabled = on; }
+
+async function geocode(q) {
+  const u = new URL(NOMINATIM);
+  u.search = new URLSearchParams({ q, format: 'jsonv2', limit: '1', addressdetails: '0' });
+  const res = await fetch(u, { headers: { 'Accept-Language': 'en' } });
+  if (!res.ok) throw new Error('Geocoding failed (' + res.status + ')');
+  const data = await res.json();
+  if (!data.length) return null;
+  return { lat: +data[0].lat, lon: +data[0].lon, label: data[0].display_name };
+}
+
+async function wiki(params) {
+  const u = new URL(WIKI);
+  u.search = new URLSearchParams({ format: 'json', formatversion: '2', origin: '*', ...params });
+  const res = await fetch(u);
+  if (!res.ok) throw new Error('Wikipedia request failed (' + res.status + ')');
+  const data = await res.json();
+  if (data.error) throw new Error(data.error.info || 'Wikipedia error');
+  return data;
+}
+
+async function nearby(lat, lon, radius) {
+  const data = await wiki({
+    action: 'query',
+    generator: 'geosearch',
+    ggscoord: lat + '|' + lon,
+    ggsradius: String(radius),
+    ggslimit: String(LIMIT),
+    prop: 'coordinates|pageimages|extracts|info',
+    codistancefrompoint: lat + '|' + lon,
+    colimit: 'max',
+    piprop: 'thumbnail',
+    pithumbsize: '240',
+    pilimit: 'max',
+    exintro: '1',
+    explaintext: '1',
+    exsentences: '2',
+    exlimit: 'max', // the API returns extracts for at most 20 pages; the rest load on click
+    inprop: 'url'
+  });
+  const pages = (data.query && data.query.pages) || [];
+  return pages
+    .filter(p => p.coordinates && p.coordinates.length)
+    .map(p => ({
+      id: p.pageid,
+      title: p.title,
+      url: p.fullurl || 'https://en.wikipedia.org/?curid=' + p.pageid,
+      lat: p.coordinates[0].lat,
+      lon: p.coordinates[0].lon,
+      dist: p.coordinates[0].dist ?? 0,
+      thumb: p.thumbnail && p.thumbnail.source,
+      extract: p.extract || ''
+    }))
+    .sort((a, b) => a.dist - b.dist);
+}
+
+async function loadExtract(page) {
+  if (page.extract || page.loading) return;
+  page.loading = true;
+  try {
+    const data = await wiki({ action: 'query', pageids: String(page.id), prop: 'extracts', exintro: '1', explaintext: '1', exsentences: '2' });
+    const p = data.query && data.query.pages && data.query.pages[0];
+    page.extract = (p && p.extract) || '';
+    render(page);
+  } catch (e) { /* keep the card without an extract */ }
+  page.loading = false;
+}
+
+const popupHtml = p =>
+  '<div class="pop">' +
+  (p.thumb ? '<img src="' + esc(p.thumb) + '" alt="">' : '') +
+  '<h3>' + esc(p.title) + '</h3>' +
+  (p.extract ? '<p>' + esc(p.extract) + '</p>' : '') +
+  '<p>' + fmtDist(p.dist) + ' away &middot; <a href="' + esc(p.url) + '" target="_blank" rel="noopener">Read on Wikipedia</a></p>' +
+  '</div>';
+
+const itemHtml = p =>
+  (p.thumb ? '<img class="thumb" src="' + esc(p.thumb) + '" alt="" loading="lazy">' : '<div class="thumb"></div>') +
+  '<div><p class="t">' + esc(p.title) + ' <span class="d">' + fmtDist(p.dist) + '</span></p>' +
+  (p.extract ? '<p class="x">' + esc(p.extract) + '</p>' : '') + '</div>';
+
+function render(p) {
+  const li = document.querySelector('#list li[data-id="' + p.id + '"]');
+  if (li) li.innerHTML = itemHtml(p);
+  const m = markers.get(p.id);
+  if (m) m.setPopupContent(popupHtml(p));
+}
+
+function select(p) {
+  document.querySelectorAll('#list li.on').forEach(el => el.classList.remove('on'));
+  const li = document.querySelector('#list li[data-id="' + p.id + '"]');
+  if (li) { li.classList.add('on'); li.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+  loadExtract(p);
+}
+
+function show(origin, pages, radius) {
+  layer.clearLayers();
+  markers.clear();
+  const list = $('list');
+  list.innerHTML = '';
+
+  L.circle([origin.lat, origin.lon], { radius, color: '#0b57d0', weight: 1, fillOpacity: 0.04 }).addTo(layer);
+  L.circleMarker([origin.lat, origin.lon], { radius: 8, color: '#fff', weight: 2, fillColor: '#d93025', fillOpacity: 1 })
+    .bindTooltip(origin.label || 'You are here').addTo(layer);
+
+  pages.forEach(p => {
+    const m = L.marker([p.lat, p.lon], { title: p.title }).bindPopup(popupHtml(p)).addTo(layer);
+    m.on('click', () => select(p));
+    markers.set(p.id, m);
+
+    const li = document.createElement('li');
+    li.dataset.id = p.id;
+    li.tabIndex = 0;
+    li.innerHTML = itemHtml(p);
+    const open = () => { map.setView([p.lat, p.lon], Math.max(map.getZoom(), 15)); m.openPopup(); select(p); };
+    li.addEventListener('click', open);
+    li.addEventListener('keydown', e => { if (e.key === 'Enter') open(); });
+    list.appendChild(li);
+  });
+
+  $('empty').hidden = pages.length > 0;
+  $('empty').textContent = 'No geotagged Wikipedia articles within ' + fmtDist(radius) + '. Try a larger radius.';
+  map.fitBounds(L.latLng(origin.lat, origin.lon).toBounds(radius * 2), { padding: [20, 20] });
+}
+
+async function run(origin) {
+  const radius = +$('r').value;
+  setStatus('Looking for Wikipedia articles nearby...');
+  const pages = await nearby(origin.lat, origin.lon, radius);
+  show(origin, pages, radius);
+  setStatus(pages.length
+    ? pages.length + ' article' + (pages.length === 1 ? '' : 's') + ' within ' + fmtDist(radius) + ' of ' + origin.label
+    : 'No articles found near ' + origin.label);
+}
+
+$('f').addEventListener('submit', async e => {
+  e.preventDefault();
+  const q = $('q').value.trim();
+  if (!q) return;
+  busy(true);
+  try {
+    setStatus('Finding the address...');
+    const origin = await geocode(q);
+    if (!origin) { setStatus('Address not found. Try adding a city or country.', true); return; }
+    await run(origin);
+  } catch (err) {
+    setStatus(err.message || 'Something went wrong. Please try again.', true);
+  } finally { busy(false); }
+});
+
+$('me').addEventListener('click', () => {
+  if (!navigator.geolocation) { setStatus('Your browser does not support geolocation.', true); return; }
+  busy(true);
+  setStatus('Getting your location...');
+  navigator.geolocation.getCurrentPosition(async pos => {
+    try {
+      await run({ lat: pos.coords.latitude, lon: pos.coords.longitude, label: 'your location' });
+    } catch (err) {
+      setStatus(err.message || 'Something went wrong. Please try again.', true);
+    } finally { busy(false); }
+  }, err => {
+    busy(false);
+    setStatus(err.code === 1 ? 'Location permission denied. Enter an address instead.' : 'Could not get your location.', true);
+  }, { enableHighAccuracy: true, timeout: 10000 });
+});
+
+$('r').addEventListener('change', () => { if ($('q').value.trim()) $('f').requestSubmit(); });
+}
+</script>
+</body>
+</html>
